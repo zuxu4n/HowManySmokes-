@@ -13,4 +13,4 @@ Data: [ECCC GeoMet](https://eccc-msc.github.io/open-data/msc-data/nwp_raqdps-fw/
 (smoke, PM2.5) and CWFIS (fires). Method:
 [Berkeley Earth](https://berkeleyearth.org/air-pollution-and-cigarette-equivalence/).
 
-A risk analogy, not chemistry. Not medical advice.
+A risk analogy. Not medical advice.
