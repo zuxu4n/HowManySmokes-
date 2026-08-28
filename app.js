@@ -145,17 +145,13 @@ const map = L.map(mapEl, {
   wheelPxPerZoomLevel: 180,
 }).setView([48.5, -84.5], 5);
 
-// CARTO's free basemap CDN now demands an API key, so the dark base comes from
-// Esri's keyless Dark Gray Canvas instead. Its tiles stop at zoom 16.
-L.tileLayer(
-  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
-  {
-    attribution: "&copy; Esri &copy; OpenStreetMap contributors",
-    // Esri serves nothing past 16; upscale those tiles for the deeper zooms.
-    maxNativeZoom: 16,
-    maxZoom: 19,
-  },
-).addTo(map);
+// CARTO's basemap CDN requires a (free) API key since mid-2026.
+const CARTO_API_KEY = "cb1_2diw_1_bd53587677b87d2498b280f7";
+
+L.tileLayer(`https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=${CARTO_API_KEY}`, {
+  attribution: "&copy; OpenStreetMap &copy; CARTO",
+  maxZoom: 19,
+}).addTo(map);
 
 // The PM2.5 scale belongs over the thing it explains. L.Control is the same
 // mechanism the zoom buttons and attribution use, so it stays pinned to the
