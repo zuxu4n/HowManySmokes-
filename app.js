@@ -231,6 +231,68 @@ let fires = []; // { id, at, area, firstdate, lastdate }
 // GeoMet rejects the milliseconds that toISOString() emits: it wants %Y-%m-%dT%H:%M:%SZ.
 const wmsTime = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 
+// GeoMet can be slow and flaky: 10-60s per request under load, some requests
+// dropped outright, and now and then a capabilities call answers "Layer not
+// available" for a layer that exists. One failed request used to be cached as
+// "no data", and since a city needs every hour of its window, that blanked
+// every circle until a reload. So every GeoMet call gets a deadline and a few
+// spaced-out tries, and a failure is only remembered when GeoMet gives a real
+// answer (an hour outside the model's range).
+//
+// GeoMet is HTTP/1.1, so the browser holds at most 6 connections to it and the
+// rest queue. The deadline counts that queueing too, so it sits well above the
+// ~30s a slow-but-working request takes; a request GeoMet has dropped never
+// answers at all, and waiting longer than this just delays the retry.
+const FETCH_TIMEOUT_MS = 75_000;
+const RETRY_DELAYS_MS = [3_000, 10_000, 25_000];
+// After the tries run out, how long until the missing hours are asked for again.
+const MISSING_RETRY_MS = 45_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A definite answer from GeoMet, not a hiccup. Never retried.
+class PermanentError extends Error {}
+
+async function withRetries(attempt) {
+  for (let i = 0; ; i++) {
+    try {
+      return await attempt();
+    } catch (err) {
+      if (err instanceof PermanentError || i >= RETRY_DELAYS_MS.length) throw err;
+      await sleep(RETRY_DELAYS_MS[i]);
+    }
+  }
+}
+
+// The deadline covers reading the body as well, since that's where a stalled
+// response actually hangs.
+async function fetchBody(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    return { res, body: await res.arrayBuffer() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The time axis a layer currently offers. Throws (and so retries) when GeoMet's
+// answer has none, which is what its spurious "Layer not available" looks like.
+function fetchTimeDimension(layer) {
+  const url =
+      `${GEOMET}?lang=en&service=WMS&version=1.3.0&request=GetCapabilities` +
+      `&LAYERS=${encodeURIComponent(layer)}`;
+  return withRetries(async () => {
+    const { res, body } = await fetchBody(url);
+    if (!res.ok) throw new Error(`GeoMet returned ${res.status}`);
+    const xml = new DOMParser().parseFromString(new TextDecoder().decode(body), "text/xml");
+    const dim = [...xml.querySelectorAll("Dimension")].find((d) => d.getAttribute("name") === "time");
+    if (!dim) throw new Error(`GeoMet offered no time range for ${layer}`);
+    return dim;
+  });
+}
+
 const labelFor = (ms) =>
     new Date(ms).toLocaleString("en-CA", {
       weekday: "short",
@@ -325,12 +387,23 @@ function preloadFrame(idx, key = currentLayerKey) {
   if (frameUrls.has(cacheKey)) return frameUrls.get(cacheKey);
 
   const url = overlayUrl(key, frames[idx]);
-  const job = new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => resolve(url);
-    img.onerror = () => resolve(null);
-    img.src = url;
-  });
+  const loadOnce = () =>
+      new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => resolve(true);
+        img.onerror = () => resolve(false);
+        img.src = url;
+      });
+  const job = (async () => {
+    for (let i = 0; ; i++) {
+      if (await loadOnce()) return url;
+      if (i >= RETRY_DELAYS_MS.length) break;
+      await sleep(RETRY_DELAYS_MS[i]);
+    }
+    // Forget the failure so the next visit to this frame asks again.
+    frameUrls.delete(cacheKey);
+    return null;
+  })();
   frameUrls.set(cacheKey, job);
   return job;
 }
@@ -357,12 +430,17 @@ async function bufferLoop() {
   if (run === bufferRun) setStatus();
 }
 
+// A frame that needed retries can land long after the user has moved on, so only
+// paint it if it's still the one being asked for.
 async function showFrame(idx) {
-  const url = await preloadFrame(idx);
-  if (url && smokeOverlay) smokeOverlay.setUrl(url);
+  const key = currentLayerKey;
+  const url = await preloadFrame(idx, key);
+  if (!url || !smokeOverlay) return;
+  if (key !== currentLayerKey || idx !== Number(timeInput.value)) return;
+  smokeOverlay.setUrl(url);
 }
 
-function setSmokeLayer(key) {
+function setSmokeLayer(key, { buffer = true } = {}) {
   currentLayerKey = key;
   const cfg = SMOKE_LAYERS[key];
   el("layer-hint").textContent = cfg.hint;
@@ -374,24 +452,29 @@ function setSmokeLayer(key) {
     }).addTo(map);
   }
   showFrame(idx);
-  bufferLoop();
+  if (buffer) bufferLoop();
 
-  el("wms-legend").src =
+  const legend = el("wms-legend");
+  const legendUrl =
       `${GEOMET}?service=WMS&version=1.3.0&request=GetLegendGraphic` +
       `&layer=${encodeURIComponent(cfg.layer)}&style=${encodeURIComponent(cfg.style)}` +
       `&format=image/png&sld_version=1.1.0`;
+  // Same flakiness as everything else from GeoMet. Re-assigning the same src
+  // makes the browser fetch it again; a layer switch in the meantime wins.
+  let legendTries = 0;
+  legend.onerror = () => {
+    if (legendTries >= RETRY_DELAYS_MS.length) return;
+    setTimeout(() => {
+      if (legend.src === legendUrl) legend.src = legendUrl;
+    }, RETRY_DELAYS_MS[legendTries++]);
+  };
+  legend.src = legendUrl;
 }
 
 // The forecast run advances twice a day, so the valid time range has to come from
 // the service rather than being assumed.
 async function loadFrames() {
-  const url =
-      `${GEOMET}?lang=en&service=WMS&version=1.3.0&request=GetCapabilities` +
-      `&LAYERS=${encodeURIComponent(SMOKE_LAYERS.sfc.layer)}`;
-  const xml = new DOMParser().parseFromString(await (await fetch(url)).text(), "text/xml");
-
-  const dim = [...xml.querySelectorAll("Dimension")].find((d) => d.getAttribute("name") === "time");
-  if (!dim) throw new Error("no time dimension in WMS capabilities");
+  const dim = await fetchTimeDimension(SMOKE_LAYERS.sfc.layer);
 
   const [start, end, step] = dim.textContent.trim().split("/");
   const stepHours = Number(/PT(\d+)H/.exec(step)?.[1] ?? 1);
@@ -489,21 +572,26 @@ function fetchGrid(ms) {
   if (gridCache.has(ms)) return Promise.resolve(gridCache.get(ms));
   if (inflight.has(ms)) return inflight.get(ms);
 
-  const job = (async () => {
-    let grid = null;
-    try {
-      const res = await fetch(gridUrl(ms));
-      // Outside a model's valid range GeoMet answers with an XML exception.
-      if (res.ok && res.headers.get("content-type")?.includes("tiff")) {
-        grid = parseGeoTiff(await res.arrayBuffer());
+  const job = withRetries(async () => {
+    const { res, body } = await fetchBody(gridUrl(ms));
+    if (res.ok && res.headers.get("content-type")?.includes("tiff")) return parseGeoTiff(body);
+    // Outside a model's valid range GeoMet answers with an XML exception located
+    // at "time". That one is a real answer; anything else is worth asking again.
+    const text = new TextDecoder().decode(body);
+    if (/locator="time"/i.test(text)) throw new PermanentError("hour outside the model's range");
+    throw new Error(`GeoMet returned ${res.status} for ${wmsTime(ms)}`);
+  }).then(
+      (grid) => {
+        gridCache.set(ms, grid);
+        return grid;
+      },
+      (err) => {
+        // Only a definite "no such hour" is remembered. A transient failure stays
+        // uncached, so the next update() asks for that hour again.
+        if (err instanceof PermanentError) gridCache.set(ms, null);
+        return null;
       }
-    } catch {
-      grid = null; // one missing hour shouldn't sink the whole window
-    }
-    gridCache.set(ms, grid);
-    inflight.delete(ms);
-    return grid;
-  })();
+  ).finally(() => inflight.delete(ms));
 
   inflight.set(ms, job);
   return job;
@@ -807,14 +895,15 @@ map.on("zoomend", () => {
 
 // The analysis only reaches the present. Everything past its newest hour has to
 // come from the forecast, so the boundary decides which coverage each hour uses.
+//
+// This has to succeed before any grid is fetched. Without it every past hour is
+// requested from the forecast, which doesn't have them, and those hours come back
+// as definite blanks.
 async function loadAnalysisRange() {
-  const url =
-      `${GEOMET}?lang=en&service=WMS&version=1.3.0&request=GetCapabilities` +
-      `&LAYERS=${encodeURIComponent(WCS_ANALYSIS)}`;
-  const xml = new DOMParser().parseFromString(await (await fetch(url)).text(), "text/xml");
-  const dim = [...xml.querySelectorAll("Dimension")].find((d) => d.getAttribute("name") === "time");
-  const latest = dim?.getAttribute("default");
-  if (latest) analysisLatest = Date.parse(latest);
+  const dim = await fetchTimeDimension(WCS_ANALYSIS);
+  const latest = Date.parse(dim.getAttribute("default"));
+  if (!Number.isFinite(latest)) throw new Error("GeoMet gave no latest analysis hour");
+  analysisLatest = latest;
 }
 
 // Cigarettes accumulated over the `hours` ending at `atMs` — so scrubbing the
@@ -963,12 +1052,27 @@ function stopPlaying() {
   playBtn.textContent = "▶";
 }
 
+// Hours in the window that GeoMet hasn't delivered yet and that are still worth
+// asking for (a definite blank is cached as null and doesn't count).
+function missingHours(atMs, hours) {
+  let missing = 0;
+  for (let i = 0; i < hours; i++) if (!gridCache.has(atMs - i * HOUR_MS)) missing++;
+  return missing;
+}
+
 function setStatus() {
   if (pending > 0) {
     statusEl.textContent = `Loading ECCC grids… ${pending} hour${pending === 1 ? "" : "s"} to go`;
     return;
   }
   const atMs = frames[Number(timeInput.value)] ?? Date.now();
+  const missing = missingHours(atMs, Number(hoursInput.value));
+  if (missing > 0) {
+    statusEl.textContent =
+        `ECCC GeoMet is slow right now: ${missing} hour${missing === 1 ? "" : "s"} ` +
+        `still missing, retrying shortly`;
+    return;
+  }
   const window = `ECCC 10 km · ${describeWindow(atMs, Number(hoursInput.value))}`;
   statusEl.textContent =
       buffered < frames.length
@@ -979,8 +1083,10 @@ function setStatus() {
 // Every scrub needs the 24h behind the new frame, so coalesce bursts of slider
 // input into a single fetch.
 let updateToken = 0;
+let missingRetry = null;
 async function update() {
   const token = ++updateToken;
+  clearTimeout(missingRetry);
   const atMs = frames[Number(timeInput.value)] ?? Date.now();
   const hours = Number(hoursInput.value);
 
@@ -989,6 +1095,10 @@ async function update() {
   if (token !== updateToken) return; // a newer scrub already superseded this one
   render();
   setStatus();
+
+  // Hours that failed every try are left uncached, so another pass picks up
+  // exactly those. Any newer update() cancels this one.
+  if (missingHours(atMs, hours) > 0) missingRetry = setTimeout(update, MISSING_RETRY_MS);
 
   // Stepping forward only ever needs the newest hour of the next window, so warm
   // those in the background rather than stalling the next frame on them. The
@@ -1041,19 +1151,30 @@ rankingEl.addEventListener("click", (e) => {
   marker.openPopup();
 });
 
+const INIT_RETRY_MS = 30_000;
+
 async function init() {
   try {
+    statusEl.textContent = "Asking ECCC GeoMet what's available…";
     await Promise.all([loadFrames(), loadAnalysisRange()]);
-    setSmokeLayer(currentLayerKey);
+    // Hold off buffering the animation: GeoMet allows the browser only 6
+    // connections, and 73 frames of preloading would queue the grids that the
+    // numbers need behind them. The current frame is still drawn right away.
+    setSmokeLayer(currentLayerKey, { buffer: false });
     statusEl.classList.remove("error");
 
     // Additive, and from a different service: a CWFIS outage shouldn't take the
     // smoke map down with it.
     loadFires().catch(() => {});
     await update(); // plume is already drawn; this fills in the numbers
+    bufferLoop();
   } catch (err) {
-    statusEl.textContent = `Couldn't load data: ${err.message}`;
+    // The capabilities calls already retried; GeoMet is down rather than slow.
+    // Keep trying instead of leaving a dead page.
+    statusEl.textContent =
+        `Couldn't reach ECCC GeoMet (${err.message}). Trying again in ${INIT_RETRY_MS / 1000}s…`;
     statusEl.classList.add("error");
+    setTimeout(init, INIT_RETRY_MS);
   }
 }
 
